@@ -1,62 +1,58 @@
 """
-Credit Cycle Data Harvester v4 — Phase-Plane + Circular EWMA Model
-====================================================================
-Core innovation: split each indicator into two INDEPENDENT signals:
-  H  (economic health level)    = sign_i × clip(z_level_i, -3, 3)
-  M  (rate-of-change momentum)  = sign_i × tanh(z_mom_i)
-
-Map composite (H, M) to a PHASE PLANE ANGLE via atan2:
-  ─────────────────────────────────────────
-  Quadrant / Condition         → Score range
-  ─────────────────────────────────────────
-  H>0, M>0  (good & improving) → Mid [1, 2)
-  H>0, M<0  (good, decelerating)→ Late [2, 3)
-  H<0, M<0  (bad & worsening)  → Recession [3, 4)
-  H<0, M>0  (bad but improving) → Early [0, 1)
-  ─────────────────────────────────────────
-
-Formula: score = (π − atan2(M, H)) mod 2π / 2π × 4
-
-Smooth with CIRCULAR zero-phase EWMA (cos/sin averaging) to handle the
-discontinuous Recession→Early wrap-around without aliasing.
-
-Data: 1980 Q1 → 2026 Q3.  Missing early series get z = 0 (neutral).
+Credit Cycle Data Harvester v5 — Expanding-Window Z-Scores + Credit Spreads (BAA10Y)
+=====================================================================================
+Key Improvements:
+  1. Credit Spreads (`BAA10YM`): Corporate Bond (Moody's Baa) minus 10-Year Treasury Yield.
+     High spreads = credit stress/risk aversion. Leads defaults and provides genuine credit risk pricing back to 1953!
+  2. Expanding-Window Z-Scores: Eliminates look-ahead bias. Indicators at date t only look at
+     history available up to date t.
+  3. Stable EWMA alpha = 0.32: Multi-quarter macroeconomic half-life, avoiding hyper-reactive flip-flops.
+  4. NBER Recessions and S&P 500 cleanly integrated into timeline.
 """
 
-import subprocess, csv, json, math
+import subprocess, csv, json, math, os
 from datetime import datetime
 import numpy as np
 
 SERIES_MAP = {
-    'defaults':  'DRBLACBS',         # C&I delinquency rate (starts ~1987 Q4)
-    'profits':   'CP',               # Corporate profits after tax
-    'gdp':       'GDP',
-    'capex':     'PNFI',             # Private nonresidential fixed investment
-    'dividends': 'DIVIDEND',
-    'buybacks':  'NCBCEBQ027S',      # NFC equity liabilities (retirements)
-    'mna':       'IEAADIN',          # US direct-investment equity acquisitions (~2000+)
-    'cash':      'BOGZ1FL104001006Q' # NFC liquid assets / ST liabilities
+    'defaults':       'DRBLACBS',         # C&I delinquency rate (starts ~1987 Q4)
+    'credit_spreads': 'BAA10YM',          # Moody's Baa Corporate Bond Spread over 10Y Treasury (1953+)
+    'profits':        'CP',               # Corporate profits after tax
+    'gdp':            'GDP',
+    'capex':          'PNFI',             # Private nonresidential fixed investment
+    'dividends':      'DIVIDEND',
+    'buybacks':       'NCBCEBQ027S',      # NFC equity liabilities (retirements)
+    'mna':            'IEAADIN',          # US direct-investment equity acquisitions (~2000+)
+    'cash':           'BOGZ1FL104001006Q' # NFC liquid assets / ST liabilities
 }
 
 # ── Sign convention: +1 = higher value → more expansionary ──────────────────
 SIGN = {
     'defaults':       -1,   # High defaults → recession
+    'credit_spreads': -1,   # High spreads → credit stress / recession
     'profit_margins': +1,   # High margins → expansion
     'capex_yoy':      +1,
     'buybacks':       +1,
     'mna':            +1,
-    'cash_ratio':     -1,   # High cash = hoarding → early/recession
+    'cash_ratio':     -1,   # High cash in late cycle = liquidity hoarding
 }
 
 # ── Intelligent weights ──────────────────────────────────────────────────────
-W_INTEL = dict(defaults=0.22, profit_margins=0.18, capex=0.17,
-               cash=0.15, buybacks=0.14, mna=0.14)
-W_EQUAL = {k: round(1/len(W_INTEL), 4) for k in W_INTEL}
+W_INTEL = dict(
+    credit_spreads=0.22,  # Core credit pricing signal (available full sample)
+    defaults=0.18,        # Core credit delinquency signal
+    profit_margins=0.16,  # Corporate earnings cushion
+    capex=0.15,           # Real investment cycle
+    cash=0.11,            # Corporate liquidity
+    buybacks=0.09,        # Capital return
+    mna=0.09              # Corporate acquisition animal spirits
+)
+W_EQUAL = {k: round(1.0 / len(W_INTEL), 4) for k in W_INTEL}
 
 # ── Phase-plane scale factors ────────────────────────────────────────────────
-H_SCALE = 1.40   # amplify level signal
-M_SCALE = 1.10   # amplify momentum signal
-EWMA_A  = 0.50   # forward-backward EWMA alpha
+H_SCALE = 1.35   # amplify level signal
+M_SCALE = 1.05   # amplify momentum signal
+EWMA_A  = 0.32   # stable quarterly EWMA alpha (multi-quarter half-life)
 
 DATE_START = "1980-01-01"
 DATE_END   = "2026-07-01"
@@ -74,27 +70,30 @@ NBER_RECESSIONS = [
 # ─────────────────────────────────────────────────────────────────────────────
 def fetch_fred(sid):
     url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
-    print(f"  {sid} ...", end=" ")
+    print(f"  {sid} ...", end=" ", flush=True)
     res = subprocess.run(["curl.exe", "-s", url], capture_output=True, text=True)
     data = {}
     if res.returncode != 0:
-        print("FAILED"); return data
+        print("FAILED")
+        return data
     for row in csv.reader(res.stdout.strip().split("\n")[1:]):
         if len(row) >= 2 and row[1] not in ('.', '', 'NA'):
             try:
                 data[row[0].strip()] = float(row[1].strip())
             except ValueError:
                 pass
-    print(f"{len(data)} obs"); return data
+    print(f"{len(data)} obs")
+    return data
 
 def fetch_sp500_quarterly():
-    """Fetch monthly S&P 500 price history back to 1980 from datasets/s-and-p-500."""
+    """Fetch monthly S&P 500 price history back to 1980."""
     url = "https://raw.githubusercontent.com/datasets/s-and-p-500/main/data/data.csv"
-    print("  S&P 500 history ...", end=" ")
+    print("  S&P 500 history ...", end=" ", flush=True)
     res = subprocess.run(["curl.exe", "-s", url], capture_output=True, text=True)
     data = {}
     if res.returncode != 0:
-        print("FAILED"); return data
+        print("FAILED")
+        return data
     for row in csv.reader(res.stdout.strip().split("\n")[1:]):
         if len(row) >= 2 and row[1] not in ('.', '', 'NA'):
             try:
@@ -104,23 +103,38 @@ def fetch_sp500_quarterly():
     print(f"{len(data)} obs")
     return data
 
-def full_zscore(arr):
-    """Z-score over full sample."""
-    a = np.asarray(arr, float)
-    mu, sd = a.mean(), a.std(ddof=0)
-    return (a - mu) / max(sd, 1e-12)
+def expanding_zscore(arr, avail_from_date, dates, min_obs=8):
+    """
+    Strict expanding window z-score to prevent look-ahead bias.
+    For each step i, mean and std are calculated strictly on data up to index i.
+    Before avail_from_date or before min_obs, returns 0.0.
+    """
+    N = len(dates)
+    avail_mask = np.array([d >= avail_from_date for d in dates])
+    out = np.zeros(N)
+    for i in range(N):
+        if not avail_mask[i]:
+            out[i] = 0.0
+            continue
+        hist = arr[:i+1][avail_mask[:i+1]]
+        if len(hist) < min_obs:
+            out[i] = 0.0
+        else:
+            mu = hist.mean()
+            sd = hist.std(ddof=0)
+            out[i] = (arr[i] - mu) / max(sd, 1e-6)
+    return out
 
-def lag_diff_zscore(arr, lag=4):
-    """Z-score of lag-differenced series (momentum signal)."""
-    a = np.asarray(arr, float)
-    mom = np.array([a[i] - a[max(0, i - lag)] for i in range(len(a))])
-    return full_zscore(mom)
+def lag_diff_expanding_zscore(arr, avail_from_date, dates, lag=4, min_obs=8):
+    """Expanding window z-score of lag difference (momentum)."""
+    N = len(dates)
+    mom = np.array([arr[i] - arr[max(0, i - lag)] for i in range(N)])
+    return expanding_zscore(mom, avail_from_date, dates, min_obs=min_obs)
 
 def circular_fbewma(raw_scores, alpha):
     """
     Zero-phase circular EWMA smoother.
     Converts scores → angles → cos/sin → EWMA forward → EWMA backward → angles → scores.
-    Handles the 0↔4 wrap-around boundary correctly.
     """
     angles  = raw_scores / 4.0 * 2.0 * np.pi
     cos_arr = np.cos(angles)
@@ -157,8 +171,8 @@ def score_to_phase(s):
 
 # ─────────────────────────────────────────────────────────────────────────────
 def run_pipeline():
-    print("=== Credit Cycle Pipeline v4 (Phase-Plane) ===\n")
-    print("Fetching FRED:")
+    print("=== Credit Cycle Pipeline v5 (Institutional Grade) ===\n")
+    print("Fetching FRED Series:")
     raw = {k: fetch_fred(v) for k, v in SERIES_MAP.items()}
     sp500_raw = fetch_sp500_quarterly()
     print()
@@ -169,7 +183,7 @@ def run_pipeline():
              for m in [1, 4, 7, 10]
              if DATE_START <= f"{y}-{m:02d}-01" <= DATE_END]
     N = len(dates)
-    print(f"Grid: {dates[0]} -> {dates[-1]}  ({N} quarters)\n")
+    print(f"Grid: {dates[0]} -> {dates[-1]} ({N} quarters)\n")
 
     # ── Carry-forward fill for each raw series ───────────────────────────────
     def build(key, fallback):
@@ -180,14 +194,15 @@ def run_pipeline():
             arr[i] = prev
         return arr
 
-    def_arr  = build('defaults',  1.3)   # DRBLACBS: valid ~1987 Q4 onward
-    cp_arr   = build('profits',   2000.)
-    gdp_arr  = build('gdp',       10000.)
-    cpx_arr  = build('capex',     1000.)
-    div_arr  = build('dividends', 400.)
-    bb_arr   = np.abs(build('buybacks', 50000.)) / 1000.    # $B
-    mna_arr  = build('mna',       40000.) / 1000.            # $B
-    csh_arr  = build('cash',      90.)
+    spread_arr = build('credit_spreads', 1.8) # BAA10YM (Baa Spread)
+    def_arr    = build('defaults',       1.3) # DRBLACBS
+    cp_arr     = build('profits',        2000.)
+    gdp_arr    = build('gdp',            10000.)
+    cpx_arr    = build('capex',          1000.)
+    div_arr    = build('dividends',      400.)
+    bb_arr     = np.abs(build('buybacks', 50000.)) / 1000.  # $B
+    mna_arr    = build('mna',            40000.) / 1000.    # $B
+    csh_arr    = build('cash',           90.)
 
     sp500_arr = np.zeros(N)
     prev_sp = 110.9
@@ -196,13 +211,13 @@ def run_pipeline():
         if v is not None: prev_sp = v
         sp500_arr[i] = prev_sp
 
-    # Find when each series actually starts (has real data from FRED)
     def first_date(key):
         dates_in_fred = sorted(raw[key].keys())
         return dates_in_fred[0] if dates_in_fred else "2099-01-01"
 
-    def_start  = first_date('defaults')   # ~1987-10-01
-    mna_start  = first_date('mna')        # ~2000-01-01
+    def_start  = first_date('defaults')       # ~1987-10-01
+    mna_start  = first_date('mna')            # ~2000-01-01
+    sprd_start = first_date('credit_spreads') # 1953-04-01 -> full 1980 coverage!
 
     # ── Derived series ───────────────────────────────────────────────────────
     margin_arr = cp_arr / np.maximum(gdp_arr, 1.0) * 100.0
@@ -211,64 +226,48 @@ def run_pipeline():
         p = max(0, i - 4)
         capex_yoy[i] = (cpx_arr[i] - cpx_arr[p]) / max(cpx_arr[p], 1.) * 100.
 
-    # ── Full-sample z-scores (computed over available portion only) ──────────
-    # For indicators with limited history, compute z over their live window,
-    # set z = 0 before they are available.
+    # ── Expanding-Window Z-Scores (Zero Look-Ahead Bias) ─────────────────────
+    zl_spd = expanding_zscore(spread_arr, sprd_start, dates, min_obs=4)
+    zl_def = expanding_zscore(def_arr,    def_start,  dates, min_obs=6)
+    zl_mar = expanding_zscore(margin_arr, dates[0],   dates, min_obs=4)
+    zl_cpy = expanding_zscore(capex_yoy,  dates[0],   dates, min_obs=4)
+    zl_csh = expanding_zscore(csh_arr,    dates[0],   dates, min_obs=4)
+    zl_bb  = expanding_zscore(bb_arr,     dates[0],   dates, min_obs=4)
+    zl_mna = expanding_zscore(mna_arr,    mna_start,  dates, min_obs=6)
 
-    def safe_zscore(arr, avail_from_date):
-        """z-score the array, but only using data from avail_from_date onward;
-           before that date return 0.0."""
-        avail_mask = np.array([d >= avail_from_date for d in dates], dtype=float)
-        out = np.zeros(N)
-        idx = np.where(avail_mask)[0]
-        if len(idx) < 4:
-            return out
-        sub = arr[idx]
-        mu, sd = sub.mean(), sub.std(ddof=0)
-        if sd < 1e-12:
-            return out
-        for i in idx:
-            out[i] = (arr[i] - mu) / sd
-        return out
-
-    zl_def  = safe_zscore(def_arr,    def_start)
-    zl_mar  = full_zscore(margin_arr)
-    zl_cpy  = full_zscore(capex_yoy)
-    zl_bb   = safe_zscore(bb_arr,     dates[0])   # buybacks: available all the way back
-    zl_mna  = safe_zscore(mna_arr,    mna_start)
-    zl_csh  = full_zscore(csh_arr)
-
-    zm_def  = safe_zscore(lag_diff_zscore(def_arr),    def_start)
-    zm_mar  = full_zscore(lag_diff_zscore(margin_arr))
-    zm_cpy  = full_zscore(lag_diff_zscore(capex_yoy, lag=2))
-    zm_bb   = safe_zscore(lag_diff_zscore(bb_arr),     dates[0])
-    zm_mna  = safe_zscore(lag_diff_zscore(mna_arr),    mna_start)
-    zm_csh  = full_zscore(lag_diff_zscore(csh_arr))
+    zm_spd = lag_diff_expanding_zscore(spread_arr, sprd_start, dates, lag=2, min_obs=4)
+    zm_def = lag_diff_expanding_zscore(def_arr,    def_start,  dates, lag=4, min_obs=6)
+    zm_mar = lag_diff_expanding_zscore(margin_arr, dates[0],   dates, lag=4, min_obs=4)
+    zm_cpy = lag_diff_expanding_zscore(capex_yoy,  dates[0],   dates, lag=2, min_obs=4)
+    zm_csh = lag_diff_expanding_zscore(csh_arr,    dates[0],   dates, lag=4, min_obs=4)
+    zm_bb  = lag_diff_expanding_zscore(bb_arr,     dates[0],   dates, lag=4, min_obs=4)
+    zm_mna = lag_diff_expanding_zscore(mna_arr,    mna_start,  dates, lag=4, min_obs=6)
 
     # ── Per-indicator level and momentum pressures ───────────────────────────
     S = SIGN
-    def lp(z, sign): return sign * np.clip(z, -3.0, 3.0)   # level pressure
-    def mp(z, sign): return sign * np.tanh(z)               # momentum pressure
+    def lp(z, sign): return sign * np.clip(z, -3.0, 3.0)
+    def mp(z, sign): return sign * np.tanh(z)
 
-    lp_def = lp(zl_def,  S['defaults'])
-    lp_mar = lp(zl_mar,  S['profit_margins'])
-    lp_cpy = lp(zl_cpy,  S['capex_yoy'])
-    lp_bb  = lp(zl_bb,   S['buybacks'])
-    lp_mna = lp(zl_mna,  S['mna'])
-    lp_csh = lp(zl_csh,  S['cash_ratio'])
+    lp_spd = lp(zl_spd, S['credit_spreads'])
+    lp_def = lp(zl_def, S['defaults'])
+    lp_mar = lp(zl_mar, S['profit_margins'])
+    lp_cpy = lp(zl_cpy, S['capex_yoy'])
+    lp_csh = lp(zl_csh, S['cash_ratio'])
+    lp_bb  = lp(zl_bb,  S['buybacks'])
+    lp_mna = lp(zl_mna, S['mna'])
 
-    mp_def = mp(zm_def,  S['defaults'])
-    mp_mar = mp(zm_mar,  S['profit_margins'])
-    mp_cpy = mp(zm_cpy,  S['capex_yoy'])
-    mp_bb  = mp(zm_bb,   S['buybacks'])
-    mp_mna = mp(zm_mna,  S['mna'])
-    mp_csh = mp(zm_csh,  S['cash_ratio'])
+    mp_spd = mp(zm_spd, S['credit_spreads'])
+    mp_def = mp(zm_def, S['defaults'])
+    mp_mar = mp(zm_mar, S['profit_margins'])
+    mp_cpy = mp(zm_cpy, S['capex_yoy'])
+    mp_csh = mp(zm_csh, S['cash_ratio'])
+    mp_bb  = mp(zm_bb,  S['buybacks'])
+    mp_mna = mp(zm_mna, S['mna'])
 
-    # key order must match W_INTEL
-    lp_map = dict(defaults=lp_def, profit_margins=lp_mar, capex=lp_cpy,
-                  cash=lp_csh, buybacks=lp_bb, mna=lp_mna)
-    mp_map = dict(defaults=mp_def, profit_margins=mp_mar, capex=mp_cpy,
-                  cash=mp_csh, buybacks=mp_bb, mna=mp_mna)
+    lp_map = dict(credit_spreads=lp_spd, defaults=lp_def, profit_margins=lp_mar,
+                  capex=lp_cpy, cash=lp_csh, buybacks=lp_bb, mna=lp_mna)
+    mp_map = dict(credit_spreads=mp_spd, defaults=mp_def, profit_margins=mp_mar,
+                  capex=mp_cpy, cash=mp_csh, buybacks=mp_bb, mna=mp_mna)
 
     def composite(weight_dict):
         tw = sum(weight_dict.values())
@@ -290,9 +289,9 @@ def run_pipeline():
     S_intel = scores_from_PL_PM(PL_intel, PM_intel)
     S_equal = scores_from_PL_PM(PL_equal, PM_equal)
 
-    # ── Diagnostics ──────────────────────────────────────────────────────────
+    # Diagnostics
     labels = [f"Q{(int(d[5:7])-1)//3+1} {d[:4]}" for d in dates]
-    print("=== Phase Trajectory (every 4 quarters) ===")
+    print("=== Phase Trajectory Sample (every 4 quarters) ===")
     for i in range(0, N, 4):
         s = S_intel[i]
         bar = '#' * int(s * 8) + '.' * max(0, 32 - int(s * 8))
@@ -301,7 +300,7 @@ def run_pipeline():
     print()
 
     cur_s = S_intel[-1]
-    print(f"CURRENT  {labels[-1]}  Score={cur_s:.3f}  {score_to_phase(cur_s)[0]}")
+    print(f"CURRENT {labels[-1]} Score={cur_s:.3f} {score_to_phase(cur_s)[0]}")
     scores_arr = list(S_intel)
     print(f"Score range: {min(scores_arr):.2f} -> {max(scores_arr):.2f}")
     ph_counts = {}
@@ -320,111 +319,102 @@ def run_pipeline():
         def c4(a): return float(a[i] - a[max(0, i-4)])
         def p4(a): return float((a[i]-a[max(0,i-4)]) / max(a[max(0,i-4)], 1.) * 100.)
 
-        st_def = "Rise" if S>=3 else "Bottom" if S>=2 else "Trend lower" if S>=1 else "Plateau"
-        st_mar = "Decline" if S>=3 else "Plateau" if S>=2 else "Expand" if S>=1 else "Recover"
-        st_cpx = "Declines" if S>=3 else "Accelerates" if S>=2 else "Stabilizes" if S>=1 else "Bottoms"
-        st_div = "Payouts decline" if S>=3 else "Payouts rise, ratios fall" if S>=2 else "Payouts rise" if S>=1 else "Payouts and ratios rise"
-        st_bb  = "Halted" if S>=3 else "Near/above FCF" if S>=2 else "Rising < FCF" if S>=1 else "Reinstated"
-        st_mna = "Cheap valuations" if S>=3 else "Mega-deals" if S>=2 else "Growing" if S>=1 else "Starting"
-        st_csh = "Rebuilding" if S>=3 else "Declining" if S>=2 else "Redeploying" if S>=1 else "Building"
+        st_spd = "Widening sharply" if S>=3 else "Tight / widening" if S>=2 else "Narrow / tight" if S>=1 else "Compressing"
+        st_def = "Surging" if S>=3 else "Cyclical bottom" if S>=2 else "Trending lower" if S>=1 else "Plateauing"
+        st_mar = "Severe contraction" if S>=3 else "Plateauing" if S>=2 else "Expanding" if S>=1 else "Recovering"
+        st_cpx = "Slashed" if S>=3 else "Accelerating" if S>=2 else "Stabilizing" if S>=1 else "Bottoming"
+        st_div = "Payout cuts" if S>=3 else "Payouts peak" if S>=2 else "Payouts rising" if S>=1 else "Rebuilding"
+        st_bb  = "Frozen" if S>=3 else "Peak / Levered" if S>=2 else "Growing" if S>=1 else "Reinstated"
+        st_mna = "Distressed sales" if S>=3 else "Mega-deals" if S>=2 else "Growing" if S>=1 else "Cautious"
+        st_csh = "Emergency rebuild" if S>=3 else "Declining" if S>=2 else "Redeploying" if S>=1 else "Liquidity build"
 
         has_def = d >= def_start
         has_mna = d >= mna_start
+        has_spd = d >= sprd_start
 
         rec = {
-            'date':         d,
-            'quarter_label': f"Q{(int(d[5:7])-1)//3+1} {d[:4]}",
+            'date':                     d,
+            'quarter_label':            f"Q{(int(d[5:7])-1)//3+1} {d[:4]}",
             'composite_score_weighted': round(S,  3),
             'composite_score_equal':    round(Sq, 3),
-            'composite_phase':  phase_name,
-            'phase_color':      phase_color,
-            'cycle_x_pct':      round(S / 4. * 100., 1),
-            'sp500':            round(float(sp500_arr[i]), 2),
+            'composite_phase':          phase_name,
+            'phase_color':              phase_color,
+            'cycle_x_pct':              round(S / 4. * 100., 1),
+            'sp500':                    round(float(sp500_arr[i]), 2),
 
-            # Per-indicator level + momentum for frontend re-weighting
             'indicator_components': {
-                'defaults':       {'level': round(float(lp_def[i]),3), 'mom': round(float(mp_def[i]),3), 'available': has_def},
-                'profit_margins': {'level': round(float(lp_mar[i]),3), 'mom': round(float(mp_mar[i]),3), 'available': True},
-                'capex':          {'level': round(float(lp_cpy[i]),3), 'mom': round(float(mp_cpy[i]),3), 'available': True},
-                'cash':           {'level': round(float(lp_csh[i]),3), 'mom': round(float(mp_csh[i]),3), 'available': True},
-                'buybacks':       {'level': round(float(lp_bb[i]), 3), 'mom': round(float(mp_bb[i]), 3), 'available': True},
-                'mna':            {'level': round(float(lp_mna[i]),3), 'mom': round(float(mp_mna[i]),3), 'available': has_mna},
-            },
-            # Legacy key kept for display / indicator cards
-            'indicator_pressures': {
-                'defaults':       round(float(lp_def[i]+mp_def[i])*0.5, 3),
-                'profit_margins': round(float(lp_mar[i]+mp_mar[i])*0.5, 3),
-                'capex':          round(float(lp_cpy[i]+mp_cpy[i])*0.5, 3),
-                'cash':           round(float(lp_csh[i]+mp_csh[i])*0.5, 3),
-                'buybacks':       round(float(lp_bb[i]+mp_bb[i])*0.5, 3),
-                'mna':            round(float(lp_mna[i]+mp_mna[i])*0.5, 3),
-                'dividends':      round(float(lp_mar[i])*0.2, 3),
+                'credit_spreads': {'level': round(float(lp_spd[i]), 3), 'mom': round(float(mp_spd[i]), 3), 'available': has_spd},
+                'defaults':       {'level': round(float(lp_def[i]), 3), 'mom': round(float(mp_def[i]), 3), 'available': has_def},
+                'profit_margins': {'level': round(float(lp_mar[i]), 3), 'mom': round(float(mp_mar[i]), 3), 'available': True},
+                'capex':          {'level': round(float(lp_cpy[i]), 3), 'mom': round(float(mp_cpy[i]), 3), 'available': True},
+                'cash':           {'level': round(float(lp_csh[i]), 3), 'mom': round(float(mp_csh[i]), 3), 'available': True},
+                'buybacks':       {'level': round(float(lp_bb[i]),  3), 'mom': round(float(mp_bb[i]),  3), 'available': True},
+                'mna':            {'level': round(float(lp_mna[i]), 3), 'mom': round(float(mp_mna[i]), 3), 'available': has_mna},
             },
 
+            'credit_spreads': {
+                'value': round(float(spread_arr[i]), 2), 'unit': '%',
+                'chg_1y': round(c4(spread_arr), 2), 'phase': st_spd,
+                'phase_score': round(float(lp_spd[i]), 3),
+                'available': has_spd,
+            },
             'defaults': {
-                'value': round(float(def_arr[i]),2), 'unit':'%',
-                'chg_1y': round(c4(def_arr),2), 'phase': st_def,
-                'phase_score': round(float(lp_def[i]),3),
+                'value': round(float(def_arr[i]), 2), 'unit': '%',
+                'chg_1y': round(c4(def_arr), 2) if has_def else 0.0, 'phase': st_def,
+                'phase_score': round(float(lp_def[i]), 3),
                 'available': has_def,
             },
             'profit_margins': {
-                'value': round(float(margin_arr[i]),2), 'unit':'% of GDP',
-                'chg_1y': round(c4(margin_arr),2), 'phase': st_mar,
-                'phase_score': round(float(lp_mar[i]),3),
+                'value': round(float(margin_arr[i]), 2), 'unit': '% of GDP',
+                'chg_1y': round(c4(margin_arr), 2), 'phase': st_mar,
+                'phase_score': round(float(lp_mar[i]), 3),
             },
             'capex': {
-                'value': round(float(cpx_arr[i]),1), 'unit':'$B',
-                'yoy': round(float(capex_yoy[i]),1), 'phase': st_cpx,
-                'phase_score': round(float(lp_cpy[i]),3),
-            },
-            'dividends': {
-                'value': round(float(div_arr[i]),1), 'unit':'$B',
-                'payout_ratio': round(float(div_arr[i]/max(cp_arr[i],1.)*100.),1),
-                'chg_1y': round(c4(div_arr),1), 'phase': st_div,
-                'phase_score': round(float(lp_mar[i])*0.3,3),
-            },
-            'buybacks': {
-                'value': round(float(bb_arr[i]),1), 'unit':'$B',
-                'yoy': round(p4(bb_arr),1), 'phase': st_bb,
-                'phase_score': round(float(lp_bb[i]),3),
-            },
-            'mna': {
-                'value': round(float(mna_arr[i]),1), 'unit':'$B',
-                'yoy': round(p4(mna_arr),1) if has_mna else 0, 'phase': st_mna,
-                'phase_score': round(float(lp_mna[i]),3),
-                'available': has_mna,
+                'value': round(float(cpx_arr[i]), 1), 'unit': '$B',
+                'yoy': round(float(capex_yoy[i]), 1), 'phase': st_cpx,
+                'phase_score': round(float(lp_cpy[i]), 3),
             },
             'cash': {
-                'value': round(float(csh_arr[i]),2), 'unit':'%',
-                'chg_1y': round(c4(csh_arr),2), 'phase': st_csh,
-                'phase_score': round(float(lp_csh[i]),3),
+                'value': round(float(csh_arr[i]), 2), 'unit': '%',
+                'chg_1y': round(c4(csh_arr), 2), 'phase': st_csh,
+                'phase_score': round(float(lp_csh[i]), 3),
+            },
+            'buybacks': {
+                'value': round(float(bb_arr[i]), 1), 'unit': '$B',
+                'yoy': round(p4(bb_arr), 1), 'phase': st_bb,
+                'phase_score': round(float(lp_bb[i]), 3),
+            },
+            'mna': {
+                'value': round(float(mna_arr[i]), 1), 'unit': '$B',
+                'yoy': round(p4(mna_arr), 1) if has_mna else 0.0, 'phase': st_mna,
+                'phase_score': round(float(lp_mna[i]), 3),
+                'available': has_mna,
             },
         }
         records.append(rec)
 
     MATRIX = [
-        {'id':'defaults','name':'Defaults','description':'C&I Loan Delinquency Rate (FRED: DRBLACBS • from 1987)',
-         'early':'Plateau','mid':'Trend lower','late':'Bottom','recession':'Rise'},
+        {'id':'credit_spreads','name':'Credit Spreads (Baa - 10Y)','description':'Moody\'s Baa Corporate Bond Spread (FRED: BAA10YM)',
+         'early':'Compressing','mid':'Narrow / tight','late':'Tight / widening','recession':'Widening sharply'},
+        {'id':'defaults','name':'Defaults & Delinquency','description':'C&I Loan Delinquency Rate (FRED: DRBLACBS)',
+         'early':'Plateauing','mid':'Trending lower','late':'Cyclical bottom','recession':'Surging'},
         {'id':'profit_margins','name':'Profit Margins','description':'Corporate Profits / GDP (FRED: CP / GDP)',
-         'early':'Recover','mid':'Expand','late':'Plateau','recession':'Decline'},
-        {'id':'capex','name':'CAPEX','description':'Private Nonresidential Fixed Investment YoY (FRED: PNFI)',
-         'early':'Bottoms','mid':'Stabilizes','late':'Accelerates','recession':'Declines'},
-        {'id':'dividends','name':'Dividends','description':'Net Corporate Dividends (FRED: DIVIDEND)',
-         'early':'Payouts and ratios rise','mid':'Payouts rise',
-         'late':'Payouts rise, ratios fall','recession':'Payouts decline'},
-        {'id':'buybacks','name':'Buybacks','description':'NFC Equity Retirements (FRED: NCBCEBQ027S)',
-         'early':'Reinstated','mid':'Rising < FCF','late':'Near/above FCF','recession':'Halted'},
-        {'id':'mna','name':'M&A','description':'US Direct Investment Acquisitions (FRED: IEAADIN • from 2000)',
-         'early':'Starting','mid':'Growing','late':'Mega-deals','recession':'Cheap valuations'},
-        {'id':'cash','name':'Cash','description':'NFC Liquid Assets / ST Liabilities (FRED: BOGZ1FL104001006Q)',
-         'early':'Building','mid':'Redeploying','late':'Declining','recession':'Rebuilding'},
+         'early':'Recovering','mid':'Expanding','late':'Plateauing','recession':'Severe contraction'},
+        {'id':'capex','name':'CAPEX (Investment)','description':'Private Nonresidential Fixed Investment YoY (FRED: PNFI)',
+         'early':'Bottoming','mid':'Stabilizing','late':'Accelerating','recession':'Slashed'},
+        {'id':'cash','name':'Corporate Cash / Liquidity','description':'NFC Liquid Assets / ST Liabilities (FRED: BOGZ1FL104001006Q)',
+         'early':'Liquidity build','mid':'Redeploying','late':'Declining','recession':'Emergency rebuild'},
+        {'id':'buybacks','name':'Share Buybacks','description':'NFC Equity Retirements (FRED: NCBCEBQ027S)',
+         'early':'Reinstated','mid':'Growing','late':'Peak / Levered','recession':'Frozen'},
+        {'id':'mna','name':'M&A Deal Activity','description':'Direct Investment Acquisitions (FRED: IEAADIN)',
+         'early':'Cautious','mid':'Growing','late':'Mega-deals','recession':'Distressed sales'},
     ]
 
     dataset = {
         'metadata': {
             'generated_at':   datetime.now().isoformat(),
-            'model_version':  '4.0 — Phase-Plane + Circular EWMA',
-            'source':         'Federal Reserve FRED • Invesco Framework',
+            'model_version':  '5.0 — Institutional Phase-Plane + Expanding Z-Scores + Credit Spreads',
+            'source':         'Federal Reserve FRED • Invesco Macro Framework',
             'quarters_count': N,
             'start_date':     dates[0],
             'end_date':       dates[-1],
@@ -434,8 +424,9 @@ def run_pipeline():
             'weights_presets': {'intelligent': W_INTEL, 'equal': W_EQUAL},
             'nber_recessions': NBER_RECESSIONS,
             'data_notes': {
-                'defaults': f'Available from {def_start}; z=0 before that date',
-                'mna':      f'Available from {mna_start}; z=0 before that date',
+                'credit_spreads': 'Moody\'s Baa Corporate Bond Yield minus 10Y Treasury (BAA10YM) available 1953+',
+                'defaults':       f'Available from {def_start}; expanding window z-score thereafter',
+                'mna':            f'Available from {mna_start}; expanding window z-score thereafter',
             }
         },
         'invesco_matrix': MATRIX,
@@ -443,10 +434,11 @@ def run_pipeline():
         'current':        records[-1],
     }
 
-    out = r"C:\Users\kaloy\.gemini\antigravity\scratch\credit_cycle_app\credit_cycle_data.json"
-    with open(out, 'w', encoding='utf-8') as f:
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    out_path = os.path.join(script_dir, "credit_cycle_data.json")
+    with open(out_path, 'w', encoding='utf-8') as f:
         json.dump(dataset, f, indent=2)
-    print(f"\nWrote {out}  ({N} records)")
+    print(f"\nWrote {out_path} ({N} records)")
 
 if __name__ == '__main__':
     run_pipeline()

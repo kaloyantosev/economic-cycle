@@ -1,27 +1,34 @@
 /**
- * Credit Cycle Web Dashboard v4 — Phase-Plane & Scrubber Sync Engine
- * ===================================================================
- * Features:
- *  - Full 1980–2026 coverage (187 quarters)
- *  - Recognizes all 4 cycle phases including RECESSIONS ([3.0, 4.0])
- *  - Real-time client-side re-weighting using indicator components (level + mom)
- *  - Scrubber moving dotted vertical line synced on the historical curve chart
- *  - Invesco matrix live highlighting
+ * Credit Cycle Web Dashboard v6 — Institutional Precision & Overlay Refinement
+ * ==============================================================================
+ * Key Updates:
+ *  1. S&P 500 Layering: Placed on top of the credit cycle line (higher order / rendered second)
+ *  2. Horizontal Cycle Markings: Cycle threshold boundaries rendered as horizontal dashed reference
+ *     levels across the full canvas (Early 0–1, Mid 1–2, Late 2–3, Recession 3–4), eliminating the vertical clutter.
+ *  3. Fixed Institutional Weights: Sliders & equal weight button removed. Fixed macro weighting model.
+ *  4. Weighted Phase Threshold / Auto-Advance Trigger: Interactive threshold trigger that calculates
+ *     the progression towards the next cycle phase.
  */
 
 let cycleData = null;
-let currentWeights = {
-  defaults:       0.22,
-  profit_margins: 0.18,
-  capex:          0.17,
-  cash:           0.15,
-  buybacks:       0.14,
-  mna:            0.14,
+
+// Fixed Institutional Macro Weights (non-adjustable)
+const currentWeights = {
+  credit_spreads: 0.22,
+  defaults:       0.18,
+  profit_margins: 0.16,
+  capex:          0.15,
+  cash:           0.11,
+  buybacks:       0.09,
+  mna:            0.09,
 };
 
-const H_SCALE = 1.40;
-const M_SCALE = 1.10;
-const EWMA_A  = 0.50;
+const H_SCALE = 1.35;
+const M_SCALE = 1.05;
+const EWMA_A  = 0.32;
+
+// User configurable Phase Auto-Advance Threshold (Default: 75% progress triggers next cycle)
+let cycleTransitionThresholdPct = 75;
 
 let selectedIndex = 0;
 let historyChart  = null;
@@ -30,17 +37,17 @@ let showSP500     = false;
 // ── Invesco phase definitions ─────────────────────────────────────────────
 const PHASES = [
   { name: 'Early cycle', min: 0.0, max: 1.0,
-    color: '#0284c7', lightColor: 'rgba(2, 132, 199, 0.14)',
-    text: 'Plateauing defaults, recovering profit margins, capex bottoming, corporate liquidity rebuild.' },
+    color: '#0284c7', lightColor: 'rgba(2, 132, 199, 0.12)',
+    text: 'Compressing credit spreads, plateauing defaults, recovering profit margins, capex bottoming, corporate liquidity rebuild.' },
   { name: 'Mid-cycle', min: 1.0, max: 2.0,
-    color: '#0d9488', lightColor: 'rgba(13, 148, 136, 0.14)',
-    text: 'Defaults trending lower, expanding corporate profit margins, steady capex, rising M&A and buybacks.' },
+    color: '#0d9488', lightColor: 'rgba(13, 148, 136, 0.12)',
+    text: 'Tight credit spreads, defaults trending lower, expanding profit margins, steady capex, rising M&A and buybacks.' },
   { name: 'Late cycle', min: 2.0, max: 3.0,
-    color: '#16a34a', lightColor: 'rgba(22, 163, 74, 0.14)',
-    text: 'Defaults at cyclical bottom, margins plateauing, capex accelerating, peak buybacks and mega-deals, cash declining.' },
+    color: '#16a34a', lightColor: 'rgba(22, 163, 74, 0.12)',
+    text: 'Spreads tight but beginning to widen, defaults at cyclical bottom, margins plateauing, accelerating capex, peak leverage.' },
   { name: 'Recession', min: 3.0, max: 4.0,
-    color: '#9333ea', lightColor: 'rgba(147, 51, 234, 0.14)',
-    text: 'Defaults surging, severe profit margin contraction, capex slashed, share buybacks frozen, liquidity scramble.' },
+    color: '#9333ea', lightColor: 'rgba(147, 51, 234, 0.12)',
+    text: 'Credit spreads widening sharply, defaults surging, severe margin contraction, capex slashed, buybacks frozen, liquidity scramble.' },
 ];
 
 function ppScore(H, M) {
@@ -104,11 +111,33 @@ function computeSmoothedScores(timeline, weights) {
   return circularFbEWMA(rawScores, EWMA_A);
 }
 
+/**
+ * Returns effective phase given the cycle score and threshold progress %.
+ * If progress within current phase >= cycleTransitionThresholdPct, automatically advance to next phase!
+ */
+function getPhaseFromScoreWithThreshold(s, thresholdPct) {
+  const baseBand = Math.min(3, Math.floor(s));
+  const intraProgressPct = (s - baseBand) * 100;
+  
+  let effectiveBand = baseBand;
+  let isAdvanced = false;
+  
+  if (intraProgressPct >= thresholdPct) {
+    effectiveBand = (baseBand + 1) % 4;
+    isAdvanced = true;
+  }
+  
+  return {
+    phase: PHASES[effectiveBand],
+    basePhase: PHASES[baseBand],
+    progressPct: intraProgressPct,
+    isAdvanced: isAdvanced,
+    nextPhase: PHASES[(baseBand + 1) % 4]
+  };
+}
+
 function getPhaseFromScore(s) {
-  if (s < 1.0) return PHASES[0];
-  if (s < 2.0) return PHASES[1];
-  if (s < 3.0) return PHASES[2];
-  return PHASES[3];
+  return getPhaseFromScoreWithThreshold(s, cycleTransitionThresholdPct).phase;
 }
 
 // ── Invesco hump curve ─────────────────────────────────────────────────────
@@ -127,15 +156,10 @@ async function init() {
   try {
     const res = await fetch('credit_cycle_data.json');
     cycleData = await res.json();
-    const wp = cycleData.metadata?.weights_presets?.intelligent;
-    if (wp) {
-      for (const k in currentWeights) {
-        if (wp[k] !== undefined) currentWeights[k] = wp[k];
-      }
-    }
     selectedIndex = cycleData.timeline.length - 1;
 
-    setupWeightControls();
+    setupThresholdControl();
+    setupWeightDisplay();
     setupTimelineSlider();
     initHistoryChart();
     renderIndicatorCards();
@@ -170,13 +194,10 @@ async function init() {
 
 // ── Dashboard update ────────────────────────────────────────────────────────
 let _cachedScores = null;
-let _cachedWeightsSig = '';
 
 function getCachedScores() {
-  const sig = JSON.stringify(currentWeights);
-  if (sig !== _cachedWeightsSig) {
+  if (!_cachedScores && cycleData?.timeline) {
     _cachedScores = computeSmoothedScores(cycleData.timeline, currentWeights);
-    _cachedWeightsSig = sig;
   }
   return _cachedScores;
 }
@@ -186,7 +207,9 @@ function updateDashboard() {
   const scores = getCachedScores();
   const S = scores[selectedIndex];
   const rec = cycleData.timeline[selectedIndex];
-  const phase = getPhaseFromScore(S);
+  
+  const phaseInfo = getPhaseFromScoreWithThreshold(S, cycleTransitionThresholdPct);
+  const phase = phaseInfo.phase;
   const normX = Math.max(0.02, Math.min(0.98, S / 4.0));
   const slope = getCycleSlope(normX);
 
@@ -195,6 +218,9 @@ function updateDashboard() {
   phaseBadge.innerText = phase.name.toUpperCase();
   phaseBadge.style.backgroundColor = phase.color;
   document.getElementById('composite-score-badge').innerText = `${S.toFixed(2)} / 4.0`;
+
+  // Update threshold tracking widget
+  updateThresholdWidget(phaseInfo, S);
 
   let slopeText, slopeClass;
   if (slope > 0.35)       { slopeText = 'Ascending — Accelerating'; slopeClass = 'text-sky-400'; }
@@ -207,7 +233,7 @@ function updateDashboard() {
   document.getElementById('phase-description-text').innerText = phase.text;
 
   drawCycleSlope(normX, S, phase, scores);
-  updateInvescoTable(rec, S);
+  updateInvescoTable(rec, S, phase);
 
   const slider = document.getElementById('history-slider');
   if (slider) {
@@ -216,6 +242,25 @@ function updateDashboard() {
   }
 
   updateHistoryChart(scores);
+}
+
+// ── Threshold Auto-Advance Display ─────────────────────────────────────────
+function updateThresholdWidget(phaseInfo, score) {
+  const bar = document.getElementById('phase-progress-fill');
+  const txt = document.getElementById('phase-progress-text');
+  const note = document.getElementById('phase-transition-note');
+  
+  const pct = Math.min(100, Math.max(0, phaseInfo.progressPct));
+  if (bar) bar.style.width = `${pct}%`;
+  if (txt) txt.innerText = `${pct.toFixed(0)}%`;
+  
+  if (note) {
+    if (phaseInfo.isAdvanced) {
+      note.innerHTML = `<span class="text-amber-400 font-bold">Auto-Triggered &gt; ${cycleTransitionThresholdPct}%:</span> Advanced from ${phaseInfo.basePhase.name} into <strong style="color:${phaseInfo.phase.color}">${phaseInfo.phase.name}</strong>`;
+    } else {
+      note.innerHTML = `Within <strong>${phaseInfo.basePhase.name}</strong>. Advances to ${phaseInfo.nextPhase.name} upon crossing ${cycleTransitionThresholdPct}%.`;
+    }
+  }
 }
 
 // ── Main Cycle Slope Canvas ────────────────────────────────────────────────
@@ -242,7 +287,7 @@ function drawCycleSlope(normX, score, phase, scores) {
     ctx.fillRect(zX, padT, plotW / 4, plotH);
     if (idx > 0) {
       ctx.beginPath(); ctx.setLineDash([4, 5]);
-      ctx.strokeStyle = 'rgba(255,255,255,0.1)'; ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)'; ctx.lineWidth = 1;
       ctx.moveTo(zX, padT); ctx.lineTo(zX, padT + plotH); ctx.stroke();
       ctx.setLineDash([]);
     }
@@ -286,45 +331,6 @@ function drawCycleSlope(normX, score, phase, scores) {
   ctx.strokeStyle = grad;
   ctx.lineWidth = 4; ctx.lineJoin = 'round';
   ctx.stroke();
-
-  // Reference lines
-  const refLines = [
-    { xR: 0.18, label: 'Early cycle', color: PHASES[0].color, tilt: -0.42 },
-    { xR: 0.46, label: 'Mid-cycle',   color: PHASES[1].color, tilt:  0.0  },
-    { xR: 0.68, label: 'Late cycle',  color: PHASES[2].color, tilt:  0.36 },
-  ];
-  refLines.forEach(ref => {
-    const rx = padL + ref.xR * plotW;
-    const ryN = getCycleY(ref.xR);
-    const ry  = padT + (1 - ryN) * (plotH - 16) + 8;
-    ctx.beginPath();
-    ctx.strokeStyle = ref.color + 'aa';
-    ctx.lineWidth = 1.5;
-    ctx.moveTo(rx, ry); ctx.lineTo(rx, padT + plotH);
-    ctx.stroke();
-    ctx.beginPath(); ctx.arc(rx, ry, 4, 0, Math.PI * 2);
-    ctx.fillStyle = ref.color; ctx.fill();
-
-    ctx.save();
-    ctx.translate(rx, ry);
-    ctx.rotate(ref.tilt);
-    ctx.fillStyle = ref.color;
-    ctx.font = 'bold 11.5px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(ref.label, -8, -14);
-    ctx.restore();
-  });
-
-  // Recession label
-  ctx.save();
-  ctx.fillStyle = PHASES[3].color;
-  ctx.font = 'bold 11.5px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  const recX = padL + 0.88 * plotW;
-  const recYN = getCycleY(0.88);
-  const recY  = padT + (1 - recYN) * (plotH - 16) + 8;
-  ctx.fillText('Recession', recX, recY - 16);
-  ctx.restore();
 
   // Current position pin
   const pinX  = padL + normX * plotW;
@@ -385,12 +391,12 @@ function _roundRect(ctx, x, y, w, h, r) {
 }
 
 // ── Invesco Reference Table ─────────────────────────────────────────────────
-function updateInvescoTable(rec, score) {
+function updateInvescoTable(rec, score, activePhaseObj) {
   const tbody = document.getElementById('invesco-table-body');
   if (!tbody || !cycleData?.invesco_matrix) return;
   tbody.innerHTML = '';
 
-  const activePhaseBand = score < 1 ? 0 : score < 2 ? 1 : score < 3 ? 2 : 3;
+  const activePhaseBand = PHASES.findIndex(p => p.name === activePhaseObj.name);
 
   cycleData.invesco_matrix.forEach(row => {
     const id  = row.id;
@@ -406,14 +412,14 @@ function updateInvescoTable(rec, score) {
     let chgHtml = '';
     if (chg !== undefined && chg !== null) {
       const isPos = chg >= 0;
-      const suffix = id === 'defaults' || id === 'cash' ? 'pp' : '%';
-      chgHtml = `<span class="text-[10px] ${isPos ? 'text-emerald-400' : 'text-rose-400'} font-semibold ml-1">${isPos ? '+' : ''}${chg}${suffix}</span>`;
+      const suffix = (id === 'defaults' || id === 'cash' || id === 'credit_spreads') ? 'pp' : '%';
+      chgHtml = `<span class="text-[10px] ${isPos ? (id==='credit_spreads'||id==='defaults'?'text-rose-400':'text-emerald-400') : (id==='credit_spreads'||id==='defaults'?'text-emerald-400':'text-rose-400')} font-semibold ml-1">${isPos ? '+' : ''}${chg}${suffix}</span>`;
     }
 
-    let indHtml = `<td class="py-3 px-4">
-      <div class="font-semibold text-slate-100 text-[13px]">${row.name}</div>
-      <div class="text-[11px] text-slate-400 font-mono mt-0.5">
-        ${val !== undefined ? `<span class="text-slate-200">${val}</span> ${unit}` : '<span class="text-slate-500 italic">Not tracked</span>'}
+    let indHtml = `<td class="py-2.5 px-3">
+      <div class="font-semibold text-slate-100 text-[12.5px]">${row.name}</div>
+      <div class="text-[10.5px] text-slate-400 font-mono mt-0.5">
+        ${val !== undefined ? `<span class="text-slate-200 font-bold">${val}</span> ${unit}` : '<span class="text-slate-500 italic">Not tracked</span>'}
         ${chgHtml}
       </div>
     </td>`;
@@ -422,13 +428,13 @@ function updateInvescoTable(rec, score) {
     phaseCols.forEach((cell, ci) => {
       const isActive = ci === activePhaseBand;
       if (isActive) {
-        indHtml += `<td class="py-3 px-4 text-[12px] relative border-l border-slate-800"
+        indHtml += `<td class="py-2.5 px-3 text-[11.5px] relative border-l border-slate-800"
           style="background:${PHASES[ci].color}22; border: 1.5px solid ${PHASES[ci].color}77; color:#fff; font-weight:700;">
           <div>${cell}</div>
-          <span style="position:absolute;top:3px;right:5px;font-size:8px;background:${PHASES[ci].color};color:#000;font-weight:900;padding:1px 4px;border-radius:3px;">ACTIVE</span>
+          <span style="position:absolute;top:3px;right:5px;font-size:7.5px;background:${PHASES[ci].color};color:#000;font-weight:900;padding:1px 3.5px;border-radius:3px;">ACTIVE</span>
         </td>`;
       } else {
-        indHtml += `<td class="py-3 px-4 text-[12px] text-slate-400 border-l border-slate-800/60">
+        indHtml += `<td class="py-2.5 px-3 text-[11.5px] text-slate-400 border-l border-slate-800/60">
           <div>${cell}</div>
         </td>`;
       }
@@ -439,59 +445,50 @@ function updateInvescoTable(rec, score) {
   });
 }
 
-// ── Weight Sliders ─────────────────────────────────────────────────────────
-function setupWeightControls() {
+// ── Fixed Weight Display (Non-adjustable) ──────────────────────────────────
+function setupWeightDisplay() {
   const container = document.getElementById('weight-sliders');
   if (!container) return;
   container.innerHTML = '';
 
   const labels = {
-    defaults:       { label: 'Defaults (Credit Stress)',   desc: 'DRBLACBS Delinquency Rate' },
-    profit_margins: { label: 'Profit Margins',             desc: 'Corporate Profits / GDP' },
-    capex:          { label: 'CAPEX',                      desc: 'Nonresidential Investment' },
-    cash:           { label: 'Corporate Cash',             desc: 'Liquid Assets / ST Liabilities' },
-    buybacks:       { label: 'Share Buybacks',             desc: 'Equity Retirements' },
-    mna:            { label: 'M&A Activity',               desc: 'Direct Investment Acquisitions' },
+    credit_spreads: { label: 'Credit Spreads (Baa - 10Y)', desc: 'Moody\'s Spread (FRED: BAA10YM)' },
+    defaults:       { label: 'Defaults & Delinquency',    desc: 'C&I Loan Delinquency (FRED: DRBLACBS)' },
+    profit_margins: { label: 'Profit Margins',              desc: 'Corporate Profits / GDP' },
+    capex:          { label: 'CAPEX (Investment)',          desc: 'Nonresidential Fixed Investment' },
+    cash:           { label: 'Corporate Cash / Liquidity',  desc: 'Liquid Assets / ST Liabilities' },
+    buybacks:       { label: 'Share Buybacks',              desc: 'Equity Retirements (FRED: NCBCEBQ027S)' },
+    mna:            { label: 'M&A Deal Activity',           desc: 'Direct Investment Acquisitions' },
   };
 
   for (const key in currentWeights) {
     const info = labels[key] || { label: key, desc: '' };
     const valPct = Math.round(currentWeights[key] * 100);
     const div = document.createElement('div');
-    div.className = 'bg-slate-900/60 p-2.5 rounded-xl border border-slate-800/80';
+    div.className = 'bg-slate-900/60 px-3 py-2 rounded-xl border border-slate-800/80 flex items-center justify-between';
     div.innerHTML = `
-      <div class="flex justify-between items-center mb-1">
-        <span class="text-[12px] font-semibold text-slate-200">${info.label}</span>
-        <span id="wv-${key}" class="text-[11px] font-mono font-bold text-sky-400 bg-sky-950/70 px-2 py-0.5 rounded border border-sky-800/50">${valPct}%</span>
+      <div>
+        <div class="text-[12px] font-semibold text-slate-200">${info.label}</div>
+        <div class="text-[9.5px] text-slate-500 font-mono">${info.desc}</div>
       </div>
-      <input type="range" id="ws-${key}" min="0" max="40" step="1" value="${valPct}" class="w-full">
+      <span class="text-[11px] font-mono font-bold text-sky-400 bg-sky-950/70 px-2.5 py-1 rounded border border-sky-800/50">${valPct}%</span>
     `;
     container.appendChild(div);
-    div.querySelector(`#ws-${key}`).addEventListener('input', e => {
-      currentWeights[key] = parseFloat(e.target.value) / 100;
-      document.getElementById(`wv-${key}`).innerText = `${e.target.value}%`;
-      _cachedWeightsSig = '';
-      updateDashboard();
-    });
   }
-
-  document.getElementById('btn-preset-intel')?.addEventListener('click', () => {
-    const wp = cycleData?.metadata?.weights_presets?.intelligent || {};
-    for (const k in currentWeights) if (wp[k] !== undefined) currentWeights[k] = wp[k];
-    syncSliders(); _cachedWeightsSig = ''; updateDashboard();
-  });
-  document.getElementById('btn-preset-equal')?.addEventListener('click', () => {
-    const eq = 1 / Object.keys(currentWeights).length;
-    for (const k in currentWeights) currentWeights[k] = eq;
-    syncSliders(); _cachedWeightsSig = ''; updateDashboard();
-  });
 }
 
-function syncSliders() {
-  for (const k in currentWeights) {
-    const pct = Math.round(currentWeights[k] * 100);
-    const s = document.getElementById(`ws-${k}`); if (s) s.value = pct;
-    const v = document.getElementById(`wv-${k}`); if (v) v.innerText = `${pct}%`;
+// ── Threshold Controller Setup ─────────────────────────────────────────────
+function setupThresholdControl() {
+  const slider = document.getElementById('threshold-slider');
+  const label = document.getElementById('threshold-value-label');
+  if (slider) {
+    slider.value = cycleTransitionThresholdPct;
+    if (label) label.innerText = `${cycleTransitionThresholdPct}%`;
+    slider.addEventListener('input', e => {
+      cycleTransitionThresholdPct = parseInt(e.target.value);
+      if (label) label.innerText = `${cycleTransitionThresholdPct}%`;
+      updateDashboard();
+    });
   }
 }
 
@@ -533,48 +530,71 @@ function setupTimelineSlider() {
   }
 }
 
-// ── Custom Plugin for Scrubber & Phase Stage Vertical Lines ───────────────
+// ── Custom Plugin: HORIZONTAL Markings, NBER Shading & Scrubber ────────────
 const historyDecorationsPlugin = {
   id: 'historyDecorations',
   beforeDatasetsDraw(chart) {
-    const { ctx, chartArea: { top, bottom }, scales: { x } } = chart;
+    const { ctx, chartArea: { top, bottom, left, right }, scales: { x, y } } = chart;
     if (!cycleData?.timeline) return;
 
-    const scores = getCachedScores();
     ctx.save();
 
-    // Detect and draw vertical lines wherever cycle score crosses a stage boundary
-    // Stages: 0: Early (<1), 1: Mid (<2), 2: Late (<3), 3: Recession (>=3)
-    const stageColors = ['#0284c7', '#0d9488', '#16a34a', '#9333ea'];
-    const stageLabels = ['EARLY', 'MID', 'LATE', 'RECESSION'];
+    // 1. NBER Official Recession Shaded Bands
+    const recessions = cycleData.metadata?.nber_recessions || [];
+    recessions.forEach(rec => {
+      let startIndex = -1;
+      let endIndex = -1;
 
-    for (let i = 1; i < scores.length; i++) {
-      const prevStage = Math.min(3, Math.floor(scores[i - 1]));
-      const currStage = Math.min(3, Math.floor(scores[i]));
-
-      if (prevStage !== currStage) {
-        const xPos = x.getPixelForValue(i);
-        if (xPos >= x.left && xPos <= x.right) {
-          const color = stageColors[currStage];
-
-          // Vertical stage line
-          ctx.beginPath();
-          ctx.setLineDash([3, 3]);
-          ctx.lineWidth = 1.25;
-          ctx.strokeStyle = color + '99';
-          ctx.moveTo(xPos, top);
-          ctx.lineTo(xPos, bottom);
-          ctx.stroke();
-
-          // Stage transition badge at the top
-          ctx.setLineDash([]);
-          ctx.font = 'bold 8.5px system-ui, sans-serif';
-          ctx.fillStyle = color;
-          ctx.textAlign = 'center';
-          ctx.fillText(stageLabels[currStage], xPos, top + 10);
-        }
+      for (let i = 0; i < cycleData.timeline.length; i++) {
+        const d = cycleData.timeline[i].date;
+        if (startIndex === -1 && d >= rec.start) startIndex = i;
+        if (d <= rec.end) endIndex = i;
       }
-    }
+
+      if (startIndex !== -1 && endIndex !== -1 && endIndex >= startIndex) {
+        const x1 = Math.max(left, x.getPixelForValue(startIndex));
+        const x2 = Math.min(right, x.getPixelForValue(endIndex));
+        const bandW = Math.max(x2 - x1, 4);
+
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.12)';
+        ctx.fillRect(x1, top, bandW, bottom - top);
+
+        // NBER label
+        ctx.font = '600 8.5px system-ui, sans-serif';
+        ctx.fillStyle = 'rgba(248, 113, 113, 0.75)';
+        ctx.textAlign = 'left';
+        ctx.fillText(rec.label, x1 + 3, top + 15);
+      }
+    });
+
+    // 2. HORIZONTAL MARKINGS OF THE CYCLE (Early 1.0, Mid 2.0, Late 3.0, Top 4.0)
+    const horizontalLevels = [
+      { level: 1.0, label: 'EARLY / MID BOUNDARY', color: '#0d9488' },
+      { level: 2.0, label: 'MID / LATE BOUNDARY', color: '#16a34a' },
+      { level: 3.0, label: 'RECESSION THRESHOLD', color: '#9333ea' },
+    ];
+
+    horizontalLevels.forEach(hl => {
+      const yPos = y.getPixelForValue(hl.level);
+      if (yPos >= top && yPos <= bottom) {
+        // Horizontal dashed line across the whole historical chart
+        ctx.beginPath();
+        ctx.setLineDash([5, 5]);
+        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = hl.color + 'aa';
+        ctx.moveTo(left, yPos);
+        ctx.lineTo(right, yPos);
+        ctx.stroke();
+
+        // Horizontal tag on right/left
+        ctx.setLineDash([]);
+        ctx.font = 'bold 8.5px system-ui, sans-serif';
+        ctx.fillStyle = hl.color;
+        ctx.textAlign = 'left';
+        ctx.fillText(hl.label, left + 8, yPos - 5);
+      }
+    });
+
     ctx.restore();
   },
   afterDatasetsDraw(chart) {
@@ -604,7 +624,7 @@ const historyDecorationsPlugin = {
   }
 };
 
-// ── Historical Chart ───────────────────────────────────────────────────────
+// ── Historical Chart (S&P 500 On Top of Cycle Score) ───────────────────────
 function initHistoryChart() {
   const ctx = document.getElementById('historyChart')?.getContext('2d');
   if (!ctx) return;
@@ -617,36 +637,40 @@ function initHistoryChart() {
     data: {
       labels,
       datasets: [
+        // Dataset 0: Cycle Score (Background layer)
         {
           label: 'Credit Cycle Score',
           data: scores,
           borderColor: '#38bdf8',
           borderWidth: 2,
           pointRadius: 0,
-          pointHoverRadius: 6,
+          pointHoverRadius: 5,
           fill: true,
           backgroundColor: (ctx) => {
             const { chart: ch, chartArea: ca } = ctx;
             if (!ca) return null;
             const g = ch.ctx.createLinearGradient(0, ca.top, 0, ca.bottom);
-            g.addColorStop(0, 'rgba(56, 189, 248, 0.25)');
+            g.addColorStop(0, 'rgba(56, 189, 248, 0.22)');
             g.addColorStop(1, 'rgba(56, 189, 248, 0.00)');
             return g;
           },
           tension: 0.3,
           yAxisID: 'y',
+          order: 2, // Drawn underneath S&P 500
         },
+        // Dataset 1: S&P 500 Price (TOP LAYER)
         {
           label: 'S&P 500 Price ($)',
           data: sp500Arr,
           borderColor: '#f59e0b',
-          borderWidth: 2,
+          borderWidth: 2.5,
           pointRadius: 0,
-          pointHoverRadius: 5,
+          pointHoverRadius: 6,
           fill: false,
           tension: 0.2,
           hidden: !showSP500,
           yAxisID: 'y1',
+          order: 1, // Drawn on top of Cycle Score
         }
       ]
     },
@@ -661,9 +685,9 @@ function initHistoryChart() {
           align: 'end',
           labels: {
             color: '#94a3b8',
-            font: { size: 11 },
-            boxWidth: 12,
-            boxHeight: 12,
+            font: { size: 10.5 },
+            boxWidth: 10,
+            boxHeight: 10,
             usePointStyle: true,
             filter: (item) => showSP500 ? true : item.text !== 'S&P 500 Price ($)'
           }
@@ -735,37 +759,44 @@ function renderIndicatorCards() {
   container.innerHTML = '';
 
   const cardDefs = [
-    { key: 'defaults',       name: 'Defaults',           color: '#ef4444', desc: 'C&I Loan Delinquency (%)' },
-    { key: 'profit_margins', name: 'Profit Margins',     color: '#10b981', desc: 'Corporate Profits / GDP (%)' },
-    { key: 'capex',          name: 'CAPEX',              color: '#f59e0b', desc: 'Fixed Investment ($B)' },
-    { key: 'cash',           name: 'Corporate Cash',     color: '#38bdf8', desc: 'Liquid Assets / ST Liab (%)' },
-    { key: 'buybacks',       name: 'Share Buybacks',     color: '#a855f7', desc: 'Net Equity Retirements ($B)' },
-    { key: 'mna',            name: 'M&A Volume',         color: '#ec4899', desc: 'Direct Investment ($B)' },
+    { key: 'credit_spreads', name: 'Credit Spreads (Baa-10Y)', color: '#38bdf8', desc: 'Moody\'s Baa Spread (%)' },
+    { key: 'defaults',       name: 'Defaults & Delinquency',   color: '#ef4444', desc: 'C&I Loan Delinquency (%)' },
+    { key: 'profit_margins', name: 'Profit Margins',           color: '#10b981', desc: 'Corporate Profits / GDP (%)' },
+    { key: 'capex',          name: 'CAPEX (Investment)',       color: '#f59e0b', desc: 'Fixed Investment ($B)' },
+    { key: 'cash',           name: 'Corporate Cash / Liq',     color: '#06b6d4', desc: 'Liquid Assets / ST Liab (%)' },
+    { key: 'buybacks',       name: 'Share Buybacks',           color: '#a855f7', desc: 'Net Equity Retirements ($B)' },
+    { key: 'mna',            name: 'M&A Deal Activity',        color: '#ec4899', desc: 'Direct Investment ($B)' },
   ];
 
   cardDefs.forEach(c => {
     const cur = cycleData.current[c.key] || {};
     const div = document.createElement('div');
-    div.className = 'glass-card p-4';
+    div.className = 'glass-card p-3.5';
 
     const chgKey = cur.chg_1y !== undefined ? 'chg_1y' : 'yoy';
     const chg = cur[chgKey];
-    const chgHtml = chg !== undefined ? `<span class="${chg >= 0 ? 'text-emerald-400' : 'text-rose-400'} text-xs font-semibold ml-auto">${chg > 0 ? '+' : ''}${chg}${chgKey === 'yoy' ? '% YoY' : ' 1y'}</span>` : '';
+    let chgHtml = '';
+    if (chg !== undefined) {
+      const isPos = chg >= 0;
+      const isBadWhenPos = (c.key === 'credit_spreads' || c.key === 'defaults');
+      const goodColor = isBadWhenPos ? (isPos ? 'text-rose-400' : 'text-emerald-400') : (isPos ? 'text-emerald-400' : 'text-rose-400');
+      chgHtml = `<span class="${goodColor} text-[11px] font-semibold ml-auto">${isPos ? '+' : ''}${chg}${chgKey === 'yoy' ? '% YoY' : ' 1y'}</span>`;
+    }
 
     div.innerHTML = `
       <div class="flex justify-between items-start mb-1">
         <div>
-          <h4 class="font-bold text-slate-100 text-sm">${c.name}</h4>
-          <p class="text-[10px] text-slate-500 font-mono">${c.desc}</p>
+          <h4 class="font-bold text-slate-100 text-xs">${c.name}</h4>
+          <p class="text-[9.5px] text-slate-500 font-mono">${c.desc}</p>
         </div>
-        <span class="text-[10px] px-2 py-0.5 rounded font-semibold bg-slate-800 text-slate-300 border border-slate-700 ml-2 whitespace-nowrap">${cur.phase || ''}</span>
+        <span class="text-[9.5px] px-2 py-0.5 rounded font-semibold bg-slate-800 text-slate-300 border border-slate-700 ml-2 whitespace-nowrap">${cur.phase || ''}</span>
       </div>
-      <div class="flex items-baseline gap-2 my-2">
-        <span class="text-xl font-bold text-white font-mono">${cur.value ?? '-'}</span>
-        <span class="text-xs text-slate-400">${cur.unit ?? ''}</span>
+      <div class="flex items-baseline gap-2 my-1.5">
+        <span class="text-lg font-bold text-white font-mono">${cur.value ?? '-'}</span>
+        <span class="text-[11px] text-slate-400">${cur.unit ?? ''}</span>
         ${chgHtml}
       </div>
-      <div class="h-14 w-full mt-2"><canvas id="mini-${c.key}"></canvas></div>
+      <div class="h-12 w-full mt-1.5"><canvas id="mini-${c.key}"></canvas></div>
     `;
     container.appendChild(div);
 

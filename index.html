@@ -45,7 +45,7 @@
           </span>
           <div>
             <h1 class="text-xl md:text-2xl font-bold tracking-tight text-white">Credit Cycle Monitor</h1>
-            <p class="text-xs text-slate-400">Federal Reserve (FRED) Data &bull; 1980–2026</p>
+            <p class="text-xs text-slate-400">Federal Reserve (FRED) Data &bull; 1980–2026 &bull; Expanding-Window Z-Scores</p>
           </div>
         </div>
       </div>
@@ -58,11 +58,11 @@
         </div>
         <div class="bg-slate-900/90 border border-slate-800 px-3.5 py-1.5 rounded-xl text-right">
           <div class="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Phase</div>
-          <div id="current-phase-badge" class="text-xs font-black uppercase px-2 py-0.5 rounded-full text-white inline-block mt-0.5 bg-emerald-600">LATE CYCLE</div>
+          <div id="current-phase-badge" class="text-xs font-black uppercase px-2 py-0.5 rounded-full text-white inline-block mt-0.5 bg-teal-600">MID-CYCLE</div>
         </div>
         <div class="bg-slate-900/90 border border-slate-800 px-3.5 py-1.5 rounded-xl text-right">
           <div class="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Score</div>
-          <div id="composite-score-badge" class="text-sm font-bold text-white font-mono">2.10 / 4.0</div>
+          <div id="composite-score-badge" class="text-sm font-bold text-white font-mono">-- / 4.0</div>
         </div>
       </div>
     </header>
@@ -107,6 +107,11 @@
             Credit Cycle Historical Curve (1980 – 2026)
             <span class="text-xs font-mono bg-blue-950/70 text-blue-400 px-2 py-0.5 rounded border border-blue-800/50">187 Quarters</span>
           </h2>
+          <div class="flex items-center gap-3 text-[11px] text-slate-400 mt-1">
+            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded bg-red-500/30 border border-red-500/50 inline-block"></span> NBER Recessions</span>
+            <span class="flex items-center gap-1"><span class="w-2.5 h-0.5 bg-sky-400 inline-block"></span> Cycle Score (0–4)</span>
+            <span class="flex items-center gap-1"><span class="w-2.5 h-0.5 bg-amber-400 inline-block"></span> S&P 500 Price (Layered on top)</span>
+          </div>
         </div>
         
         <!-- Controls: S&P 500 Toggle & Timeline Slider -->
@@ -131,7 +136,7 @@
       </div>
     </section>
 
-    <!-- Reference Table & Dynamic Weighting Grid -->
+    <!-- Reference Table & Fixed Weighting Grid -->
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
 
       <!-- Invesco Reference Matrix -->
@@ -160,28 +165,46 @@
         </div>
       </div>
 
-      <!-- Dynamic Weighting Controller -->
-      <div class="glass-card p-5 md:p-6 flex flex-col justify-between">
+      <!-- Institutional Weighting & Phase Auto-Advance Threshold (Right Column) -->
+      <div class="glass-card p-5 md:p-6 flex flex-col justify-between space-y-4">
         <div>
+          <!-- Fixed Weighting Model Header -->
           <div class="flex items-center justify-between mb-3">
             <h3 class="text-base font-bold text-white">
-              Weighting Model
+              Institutional Weights
             </h3>
+            <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-950 text-emerald-400 border border-emerald-800/60">Fixed Model</span>
           </div>
 
-          <!-- Preset Toggle Buttons -->
-          <div class="grid grid-cols-2 gap-2 mb-4">
-            <button id="btn-preset-intel" class="px-2.5 py-1.5 text-xs font-bold rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-all">
-              Intelligent Weights
-            </button>
-            <button id="btn-preset-equal" class="px-2.5 py-1.5 text-xs font-bold rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-all">
-              Equal Weights
-            </button>
+          <!-- Fixed Weight List (Sliders and Equal button removed) -->
+          <div id="weight-sliders" class="space-y-1.5 mb-4">
+            <!-- Dynamically populated fixed weights -->
           </div>
 
-          <!-- Weight Sliders List -->
-          <div id="weight-sliders" class="space-y-2.5">
-            <!-- Dynamically generated sliders -->
+          <!-- Weighted % Threshold Auto-Advance Section -->
+          <div class="pt-3 border-t border-slate-800/80">
+            <div class="flex items-center justify-between mb-1.5">
+              <span class="text-xs font-bold text-slate-200">Phase Auto-Advance Threshold:</span>
+              <span id="threshold-value-label" class="text-xs font-mono font-bold text-amber-400 bg-amber-950/70 px-2 py-0.5 rounded border border-amber-800/60">75%</span>
+            </div>
+            <p class="text-[10.5px] text-slate-400 leading-tight mb-2">
+              Crossing this % progress within a cycle phase will automatically count as entering the next cycle phase.
+            </p>
+            <input type="range" id="threshold-slider" min="50" max="95" step="5" value="75" class="w-full">
+            
+            <!-- Live Phase Progression Bar -->
+            <div class="mt-3 bg-slate-950/80 p-2.5 rounded-xl border border-slate-800 text-xs">
+              <div class="flex justify-between items-center text-[11px] mb-1">
+                <span class="text-slate-400">Intra-Phase Progress:</span>
+                <span id="phase-progress-text" class="font-mono font-bold text-sky-400">0%</span>
+              </div>
+              <div class="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
+                <div id="phase-progress-fill" class="bg-gradient-to-r from-sky-500 to-amber-400 h-full rounded-full transition-all duration-300" style="width: 0%"></div>
+              </div>
+              <div id="phase-transition-note" class="text-[10px] text-slate-400 mt-2 leading-tight">
+                Calculating transition state...
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -194,14 +217,14 @@
         Indicators
       </h3>
 
-      <div id="indicator-cards-container" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+      <div id="indicator-cards-container" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
         <!-- Rendered by app.js -->
       </div>
     </section>
 
     <!-- Footer -->
     <footer class="pt-4 pb-8 border-t border-slate-800/80 text-xs text-slate-500 flex justify-between">
-      <span>Federal Reserve (FRED) Data &bull; 1980–2026</span>
+      <span>Federal Reserve (FRED) Data &bull; 1980–2026 &bull; Expanding Z-Score Model</span>
       <span>187 Quarters</span>
     </footer>
 
