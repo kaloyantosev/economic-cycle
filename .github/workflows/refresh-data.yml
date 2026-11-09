@@ -1,0 +1,43 @@
+name: Refresh credit cycle data
+
+# FRED series update at different times (monthly spreads, quarterly GDP/Z.1,
+# SLOOS). A weekly run keeps the site current without missing any release.
+on:
+  schedule:
+    - cron: '0 7 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python fetch_data.py
+        env:
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}  # optional; falls back to FRED's CSV endpoint
+      - name: Commit if changed
+        run: |
+          # generated_at always changes, so compare everything except it
+          if python - <<'PY'
+          import json, subprocess, sys
+          old = json.loads(subprocess.run(["git", "show", "HEAD:credit_cycle_data.json"], capture_output=True, text=True).stdout or "{}")
+          new = json.load(open("credit_cycle_data.json"))
+          for d in (old, new):
+              d.pop("generated_at", None)
+          sys.exit(0 if old == new else 1)
+          PY
+          then
+            echo "No new data."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add credit_cycle_data.json
+          git commit -m "data: refresh credit cycle ($(date -u +%Y-%m-%d))"
+          git push

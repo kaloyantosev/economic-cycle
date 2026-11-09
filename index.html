@@ -4,236 +4,101 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Credit Cycle Monitor</title>
-  
-  <!-- Tailwind CSS CDN -->
-  <script src="https://cdn.tailwindcss.com"></script>
-  
-  <!-- Chart.js CDN -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-  
-  <!-- Custom Styles -->
+  <meta name="description" content="Where the US credit cycle stands: six FRED indicators combined into a real-time, look-ahead-free phase call, with the historical record of each phase.">
   <link rel="stylesheet" href="style.css">
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          colors: {
-            brand: {
-              dark: '#090d16',
-              card: '#141e33',
-              border: '#1e293b'
-            }
-          }
-        }
-      }
-    }
-  </script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 </head>
-<body class="bg-[#090d16] text-slate-100 antialiased p-4 md:p-8">
-
-  <div class="max-w-7xl mx-auto space-y-6">
-
-    <!-- Header -->
-    <header class="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-800">
-      <div>
-        <div class="flex items-center gap-3">
-          <span class="p-2 rounded-xl bg-blue-600/20 border border-blue-500/30 text-blue-400">
-            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6"></path>
-            </svg>
-          </span>
-          <div>
-            <h1 class="text-xl md:text-2xl font-bold tracking-tight text-white">Credit Cycle Monitor</h1>
-            <p class="text-xs text-slate-400">Federal Reserve (FRED) Data &bull; 1980–2026 &bull; Expanding-Window Z-Scores</p>
-          </div>
-        </div>
-      </div>
-
-      <!-- Live Status Pills -->
-      <div class="flex flex-wrap items-center gap-2">
-        <div class="bg-slate-900/90 border border-slate-800 px-3.5 py-1.5 rounded-xl text-right">
-          <div class="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Quarter</div>
-          <div id="current-quarter-badge" class="text-sm font-bold text-sky-400 font-mono">Q3 2026</div>
-        </div>
-        <div class="bg-slate-900/90 border border-slate-800 px-3.5 py-1.5 rounded-xl text-right">
-          <div class="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Phase</div>
-          <div id="current-phase-badge" class="text-xs font-black uppercase px-2 py-0.5 rounded-full text-white inline-block mt-0.5 bg-teal-600">MID-CYCLE</div>
-        </div>
-        <div class="bg-slate-900/90 border border-slate-800 px-3.5 py-1.5 rounded-xl text-right">
-          <div class="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Score</div>
-          <div id="composite-score-badge" class="text-sm font-bold text-white font-mono">-- / 4.0</div>
-        </div>
-      </div>
-    </header>
-
-    <!-- The Invesco Credit Cycle Slope -->
-    <section class="glass-card p-5 md:p-6">
-      <div class="flex flex-col md:flex-row md:items-center justify-between gap-2 mb-3">
-        <div>
-          <h2 class="text-lg font-bold tracking-tight text-white flex items-center gap-2">
-            Phases of the Credit Cycle
-          </h2>
-          <p class="text-xs text-slate-400 mt-0.5">
-            Trajectory: <span id="current-slope-text" class="text-slate-200">Calculating...</span>
-          </p>
-        </div>
-        <div class="flex items-center gap-3 text-xs font-medium">
-          <div class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-sky-500 inline-block"></span> Early</div>
-          <div class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-teal-500 inline-block"></span> Mid</div>
-          <div class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block"></span> Late</div>
-          <div class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-purple-500 inline-block"></span> Recession</div>
-        </div>
-      </div>
-
-      <!-- Canvas for Credit Cycle Slope Curve -->
-      <div class="curve-canvas-wrap bg-slate-950/70 rounded-2xl border border-slate-800/80 p-2 overflow-hidden shadow-inner">
-        <canvas id="cycleCanvas" class="w-full h-full block"></canvas>
-      </div>
-
-      <!-- Phase Description Banner -->
-      <div class="mt-3 p-3 rounded-xl bg-slate-900/60 border border-slate-800 text-xs flex items-center justify-between gap-4">
-        <p id="phase-description-text" class="text-slate-300 font-medium">
-          Loading cycle description...
-        </p>
-      </div>
-    </section>
-
-    <!-- Historical Credit Cycle Trajectory (1980–2026) -->
-    <section class="glass-card p-5 md:p-6">
-      <div class="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-4">
-        <div>
-          <h2 class="text-lg font-bold tracking-tight text-white flex items-center gap-2">
-            Credit Cycle Historical Curve (1980 – 2026)
-            <span class="text-xs font-mono bg-blue-950/70 text-blue-400 px-2 py-0.5 rounded border border-blue-800/50">187 Quarters</span>
-          </h2>
-          <div class="flex items-center gap-3 text-[11px] text-slate-400 mt-1">
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded bg-red-500/30 border border-red-500/50 inline-block"></span> NBER Recessions</span>
-            <span class="flex items-center gap-1"><span class="w-2.5 h-0.5 bg-sky-400 inline-block"></span> Cycle Score (0–4)</span>
-            <span class="flex items-center gap-1"><span class="w-2.5 h-0.5 bg-amber-400 inline-block"></span> S&P 500 Price (Layered on top)</span>
-          </div>
-        </div>
-        
-        <!-- Controls: S&P 500 Toggle & Timeline Slider -->
-        <div class="flex flex-wrap items-center gap-2.5">
-          <button id="toggle-sp500-btn" class="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-all">
-            <span class="w-2 h-2 rounded-full bg-amber-400 inline-block"></span>
-            <span>S&P 500</span>
-            <span id="sp500-status-tag" class="text-[10px] font-mono text-slate-400 ml-0.5">OFF</span>
-          </button>
-
-          <div class="flex items-center gap-2.5 bg-slate-900/90 px-3 py-1.5 rounded-xl border border-slate-800">
-            <span class="text-xs text-slate-400 font-semibold whitespace-nowrap">Scrubber:</span>
-            <input type="range" id="history-slider" min="0" max="186" value="186" class="w-36 md:w-48">
-            <span id="slider-label" class="text-xs font-mono text-sky-400 font-bold whitespace-nowrap">Q3 2026</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Main Historical Chart -->
-      <div class="h-64 md:h-72 w-full">
-        <canvas id="historyChart"></canvas>
-      </div>
-    </section>
-
-    <!-- Reference Table & Fixed Weighting Grid -->
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-
-      <!-- Invesco Reference Matrix -->
-      <div class="lg:col-span-2 glass-card p-5 md:p-6">
-        <div class="mb-3">
-          <h3 class="text-base font-bold text-white">
-            Reference Matrix & Live Indicator States
-          </h3>
-        </div>
-
-        <div class="overflow-x-auto rounded-xl border border-slate-800">
-          <table class="w-full text-left text-xs border-collapse">
-            <thead>
-              <tr class="bg-slate-900/90 text-slate-300 font-bold border-b border-slate-800">
-                <th class="py-2.5 px-3 w-1/5">Indicator</th>
-                <th class="py-2.5 px-3 w-1/5 bg-sky-950/40 text-sky-400 border-l border-slate-800">Early cycle</th>
-                <th class="py-2.5 px-3 w-1/5 bg-teal-950/40 text-teal-400 border-l border-slate-800">Mid-cycle</th>
-                <th class="py-2.5 px-3 w-1/5 bg-emerald-950/40 text-emerald-400 border-l border-slate-800">Late cycle</th>
-                <th class="py-2.5 px-3 w-1/5 bg-purple-950/40 text-purple-400 border-l border-slate-800">Recession</th>
-              </tr>
-            </thead>
-            <tbody id="invesco-table-body" class="divide-y divide-slate-800/60 bg-slate-950/50">
-              <!-- Dynamically populated via app.js -->
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- Institutional Weighting & Phase Auto-Advance Threshold (Right Column) -->
-      <div class="glass-card p-5 md:p-6 flex flex-col justify-between space-y-4">
-        <div>
-          <!-- Fixed Weighting Model Header -->
-          <div class="flex items-center justify-between mb-3">
-            <h3 class="text-base font-bold text-white">
-              Institutional Weights
-            </h3>
-            <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-950 text-emerald-400 border border-emerald-800/60">Fixed Model</span>
-          </div>
-
-          <!-- Fixed Weight List (Sliders and Equal button removed) -->
-          <div id="weight-sliders" class="space-y-1.5 mb-4">
-            <!-- Dynamically populated fixed weights -->
-          </div>
-
-          <!-- Weighted % Threshold Auto-Advance Section -->
-          <div class="pt-3 border-t border-slate-800/80">
-            <div class="flex items-center justify-between mb-1.5">
-              <span class="text-xs font-bold text-slate-200">Phase Auto-Advance Threshold:</span>
-              <span id="threshold-value-label" class="text-xs font-mono font-bold text-amber-400 bg-amber-950/70 px-2 py-0.5 rounded border border-amber-800/60">75%</span>
-            </div>
-            <p class="text-[10.5px] text-slate-400 leading-tight mb-2">
-              Crossing this % progress within a cycle phase will automatically count as entering the next cycle phase.
-            </p>
-            <input type="range" id="threshold-slider" min="50" max="95" step="5" value="75" class="w-full">
-            
-            <!-- Live Phase Progression Bar -->
-            <div class="mt-3 bg-slate-950/80 p-2.5 rounded-xl border border-slate-800 text-xs">
-              <div class="flex justify-between items-center text-[11px] mb-1">
-                <span class="text-slate-400">Intra-Phase Progress:</span>
-                <span id="phase-progress-text" class="font-mono font-bold text-sky-400">0%</span>
-              </div>
-              <div class="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
-                <div id="phase-progress-fill" class="bg-gradient-to-r from-sky-500 to-amber-400 h-full rounded-full transition-all duration-300" style="width: 0%"></div>
-              </div>
-              <div id="phase-transition-note" class="text-[10px] text-slate-400 mt-2 leading-tight">
-                Calculating transition state...
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
+<body>
+  <header class="top">
+    <div class="wrap top-row">
+      <span class="brand">Credit Cycle Monitor</span>
+      <span class="muted small" id="updated"></span>
     </div>
+  </header>
 
-    <!-- Indicator Cards -->
-    <section class="space-y-3">
-      <h3 class="text-base font-bold tracking-tight text-white">
-        Indicators
-      </h3>
+  <main class="wrap">
+    <section class="hero">
+      <div class="hero-text">
+        <p class="eyebrow" id="hero-quarter">Loading…</p>
+        <h1><span class="dot" id="hero-dot"></span><span id="hero-phase">—</span></h1>
+        <p id="hero-desc" class="lead"></p>
+        <dl class="kpis">
+          <div><dt>Health</dt><dd id="kpi-health">—</dd><span class="muted small">composite z-score</span></div>
+          <div><dt>Momentum</dt><dd id="kpi-mom">—</dd><span class="muted small">2-quarter change</span></div>
+          <div><dt>Inputs</dt><dd id="kpi-n">—</dd><span class="muted small">of 6 published</span></div>
+        </dl>
+        <p class="muted small" id="hero-note"></p>
+      </div>
+      <figure class="card clock">
+        <div class="clock-box"><canvas id="clock" aria-label="Phase clock: health against momentum, last 12 quarters"></canvas></div>
+        <figcaption class="muted small">Phase clock: last 12 quarters. Cycles usually turn clockwise.</figcaption>
+      </figure>
+    </section>
 
-      <div id="indicator-cards-container" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
-        <!-- Rendered by app.js -->
+    <section>
+      <div class="section-head">
+        <h2>History since 1980</h2>
+        <label class="toggle"><input type="checkbox" id="sp-toggle"> S&amp;P 500 (log)</label>
+      </div>
+      <div class="card chart-card"><canvas id="history"></canvas></div>
+      <div class="legend" id="legend"></div>
+    </section>
+
+    <section>
+      <h2>Indicators</h2>
+      <p class="muted">Each is z-scored against its own history up to that quarter, signed so that positive means healthier credit.</p>
+      <div class="card table-wrap">
+        <table id="ind-table">
+          <thead>
+            <tr><th>Indicator</th><th class="r">Latest</th><th class="r">1-yr change</th><th>Z-score (+ = healthy)</th><th>Own phase</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
       </div>
     </section>
 
-    <!-- Footer -->
-    <footer class="pt-4 pb-8 border-t border-slate-800/80 text-xs text-slate-500 flex justify-between">
-      <span>Federal Reserve (FRED) Data &bull; 1980–2026 &bull; Expanding Z-Score Model</span>
-      <span>187 Quarters</span>
-    </footer>
+    <section>
+      <h2>Does the phase call mean anything?</h2>
+      <p class="muted">What followed each real-time phase call, 1980 to today. Calls use only data published by then, so this is out-of-sample in time (though FRED data revisions are not undone).</p>
+      <div class="card table-wrap">
+        <table id="stats-table">
+          <thead>
+            <tr><th>Phase</th><th class="r">Quarters</th><th class="r">Recession within 4Q</th><th class="r">S&amp;P next 4Q, median</th><th class="r">S&amp;P next 4Q, mean</th><th class="r">% positive</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
 
-  </div>
+    <section class="method">
+      <h2>Methodology</h2>
+      <details open>
+        <summary>How the phase is computed</summary>
+        <ol>
+          <li><b>Six indicators</b> from FRED, all stationary (spreads, ratios, survey balances, growth rates): Baa–Treasury spread, bank lending standards (SLOOS), C&amp;I delinquencies, profits/GDP, real capex growth, and corporate credit growth relative to GDP.</li>
+          <li><b>Real-time alignment.</b> Market and survey data count in the quarter they are observed. GDP, profits, delinquencies and Flow of Funds data are lagged one quarter to reflect publication delays. Indicators not yet published for the latest quarter are left out rather than carried forward.</li>
+          <li><b>Expanding-window z-scores</b> (at least 5 years of history, capped at ±3), using only data up to each quarter.</li>
+          <li><b>Health</b> = equal-weighted mean of the available z-scores, smoothed with a one-sided EWMA (α = 0.5). <b>Momentum</b> = 2-quarter change in health.</li>
+          <li><b>Phase</b> by quadrant: Early (health &lt; 0, improving), Mid (≥ 0, improving), Late (≥ 0, deteriorating), Downturn (&lt; 0, deteriorating).</li>
+        </ol>
+      </details>
+      <details>
+        <summary>Limitations</summary>
+        <ul>
+          <li>FRED serves today's revised data, not the figures known at the time, so history is close to real time but not exact.</li>
+          <li>About six recessions since 1980 is a small sample. Treat the evidence table as descriptive, not a calibrated probability.</li>
+          <li>Phase boundaries are hard thresholds: when momentum is near zero the call can flip between neighbouring phases from one quarter to the next.</li>
+          <li>Sudden external shocks (COVID 2020) hit before quarterly credit data can react.</li>
+        </ul>
+      </details>
+    </section>
+  </main>
 
-  <!-- Loading State Fallback -->
-  <div id="app-loading"></div>
+  <footer class="wrap muted small foot">
+    Data: Federal Reserve Bank of St. Louis (FRED), NBER recession dates via FRED (USREC), S&amp;P 500 via datasets/s-and-p-500. Refreshed weekly. Not investment advice.
+    · <a href="https://github.com/kaloyantosev/economic-cycle">Source</a>
+  </footer>
 
-  <!-- App Script -->
   <script src="app.js"></script>
 </body>
 </html>
